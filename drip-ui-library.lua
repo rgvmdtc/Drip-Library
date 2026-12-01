@@ -21,6 +21,50 @@ local DRAG_TWEEN = TweenInfo.new(0.42, Enum.EasingStyle.Quart, Enum.EasingDirect
 local INDICATOR_TWEEN = TweenInfo.new(0.46, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
 local DEFAULT_TOGGLE_BIND = Enum.KeyCode.RightShift
 local DEFAULT_KEYBINDER_BIND = Enum.KeyCode.E
+
+-- Gamepad support (PlayStation DualSense / Xbox / generic controllers).
+-- Roblox delivers controller buttons through UserInputService.InputBegan as
+-- Enum.KeyCode values (ButtonA, ButtonR2, DPadUp, ...) but with a Gamepad
+-- UserInputType instead of Keyboard, so KeyBinder treats them as normal keys
+-- while still recognising which inputs are a controller.
+local GAMEPAD_INPUT_TYPES = {
+	[Enum.UserInputType.Gamepad1] = true,
+	[Enum.UserInputType.Gamepad2] = true,
+	[Enum.UserInputType.Gamepad3] = true,
+	[Enum.UserInputType.Gamepad4] = true,
+	[Enum.UserInputType.Gamepad5] = true,
+	[Enum.UserInputType.Gamepad6] = true,
+	[Enum.UserInputType.Gamepad7] = true,
+	[Enum.UserInputType.Gamepad8] = true,
+}
+local function isGamepadInputType(ut)
+	return GAMEPAD_INPUT_TYPES[ut] == true
+end
+-- Short dual labels: PlayStation glyph / Xbox letter so both controllers read it.
+local GAMEPAD_BUTTON_NAMES = {
+	[Enum.KeyCode.ButtonA] = "\u{2715}/A",      -- Cross  / A
+	[Enum.KeyCode.ButtonB] = "\u{25CB}/B",      -- Circle / B
+	[Enum.KeyCode.ButtonX] = "\u{25A1}/X",      -- Square / X
+	[Enum.KeyCode.ButtonY] = "\u{25B3}/Y",      -- Triangle / Y
+	[Enum.KeyCode.ButtonR1] = "R1/RB",
+	[Enum.KeyCode.ButtonL1] = "L1/LB",
+	[Enum.KeyCode.ButtonR2] = "R2/RT",
+	[Enum.KeyCode.ButtonL2] = "L2/LT",
+	[Enum.KeyCode.ButtonR3] = "R3/RS",
+	[Enum.KeyCode.ButtonL3] = "L3/LS",
+	[Enum.KeyCode.ButtonSelect] = "Select",
+	[Enum.KeyCode.ButtonStart] = "Start",
+	[Enum.KeyCode.DPadUp] = "D-Up",
+	[Enum.KeyCode.DPadDown] = "D-Down",
+	[Enum.KeyCode.DPadLeft] = "D-Left",
+	[Enum.KeyCode.DPadRight] = "D-Right",
+}
+-- Thumbstick axes arrive via InputBegan too but should never be bound as buttons.
+local GAMEPAD_IGNORED_KEYCODES = {
+	[Enum.KeyCode.Thumbstick1] = true,
+	[Enum.KeyCode.Thumbstick2] = true,
+	[Enum.KeyCode.Unknown] = true,
+}
 local TYPEWRITER_STEP_DELAY = 0.07
 local TYPEWRITER_START_DELAY = 0.35
 local TYPEWRITER_DELETE_STEP_DELAY = 0.05
@@ -715,7 +759,8 @@ function DripUI:CreateWindow(options)
 			return
 		end
 
-		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == windowObject._toggleBind then
+		if (input.UserInputType == Enum.UserInputType.Keyboard or isGamepadInputType(input.UserInputType))
+			and input.KeyCode == windowObject._toggleBind then
 			windowObject:SetVisible(not windowObject._isVisible)
 		end
 	end)
@@ -1615,9 +1660,13 @@ local CAPTURABLE_MOUSE_BUTTONS = {
 }
 
 -- A binding is { kind = "key"|"mouse", value = EnumItem, name = string }
+-- "key" covers both keyboard keys and gamepad buttons (both are Enum.KeyCode).
+local function keyCodeDisplayName(kc)
+	return GAMEPAD_BUTTON_NAMES[kc] or kc.Name
+end
 local function makeKeyBinding(keyCode)
 	local kc = parseKeyCode(keyCode, DEFAULT_KEYBINDER_BIND)
-	return { kind = "key", value = kc, name = kc.Name }
+	return { kind = "key", value = kc, name = keyCodeDisplayName(kc) }
 end
 
 local function makeMouseBinding(inputType)
@@ -1700,12 +1749,19 @@ function Tab:KeyBinder(config)
 		tween(holder, HOVER_TWEEN, { BackgroundTransparency = 0.9 })
 	end)
 
-	-- Keyboard capture
+	-- Capture + fire for keyboard keys, mouse buttons AND gamepad buttons.
+	-- Gamepad buttons (PlayStation / Xbox / generic) arrive as Enum.KeyCode with a
+	-- Gamepad UserInputType, so they bind exactly like keyboard keys (kind="key").
 	local keyConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-		if input.UserInputType == Enum.UserInputType.Keyboard then
-			if listening then
+		local inputType = input.UserInputType
+		local isKeyboard = inputType == Enum.UserInputType.Keyboard
+		local isGamepad = isGamepadInputType(inputType)
+
+		-- LISTENING: capture whatever the user presses next.
+		if listening then
+			if isKeyboard then
 				if input.KeyCode == Enum.KeyCode.Escape then
-					-- Escape cancels listening without changing binding
+					-- Escape cancels listening without changing the binding
 					listening = false
 					keyLabel.Text = binding.name
 					keyLabel.TextColor3 = self._theme.Text
@@ -1713,32 +1769,30 @@ function Tab:KeyBinder(config)
 					applyBinding(makeKeyBinding(input.KeyCode), true)
 				end
 				return
-			end
-			-- Fire callback when bound key is pressed during normal use
-			if not gameProcessed
-				and not UserInputService:GetFocusedTextBox()
-				and binding.kind == "key"
-				and input.KeyCode == binding.value then
-				safeCallback(callback, binding)
+			elseif isGamepad then
+				-- Ignore thumbstick axes; bind any real controller button.
+				if not GAMEPAD_IGNORED_KEYCODES[input.KeyCode] then
+					applyBinding(makeKeyBinding(input.KeyCode), true)
+				end
+				return
+			else
+				for _, ut in ipairs(CAPTURABLE_MOUSE_BUTTONS) do
+					if inputType == ut then
+						applyBinding(makeMouseBinding(ut), true)
+						return
+					end
+				end
 			end
 			return
 		end
 
-		-- Mouse button capture (RMB, Thumb, MB4, MB5)
-		if listening then
-			for _, ut in ipairs(CAPTURABLE_MOUSE_BUTTONS) do
-				if input.UserInputType == ut then
-					applyBinding(makeMouseBinding(ut), true)
-					return
-				end
-			end
+		-- NORMAL USE: fire the callback when the bound input is pressed.
+		if gameProcessed or UserInputService:GetFocusedTextBox() then
+			return
 		end
-
-		-- Fire callback when bound mouse button is pressed during normal use
-		if not gameProcessed
-			and not UserInputService:GetFocusedTextBox()
-			and binding.kind == "mouse"
-			and input.UserInputType == binding.value then
+		if binding.kind == "key" and (isKeyboard or isGamepad) and input.KeyCode == binding.value then
+			safeCallback(callback, binding)
+		elseif binding.kind == "mouse" and inputType == binding.value then
 			safeCallback(callback, binding)
 		end
 	end)
